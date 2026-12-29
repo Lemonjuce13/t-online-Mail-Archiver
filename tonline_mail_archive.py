@@ -20,6 +20,7 @@ right:  sender, subject, date = name.rsplit("-", 2)
 
 Run:  python tonline_mail_archive.py
  or:  python tonline_mail_archive.py --format html --output "../mail-archive"
+ or:  python tonline_mail_archive.py --skip Spam "INBOX/Newsletter*"
  or:  python tonline_mail_archive.py --convert "../mail-archive" --format md
 All options:  python tonline_mail_archive.py --help
 
@@ -30,6 +31,7 @@ import argparse
 import base64
 import email
 import email.policy
+import fnmatch
 import getpass
 import html
 import imaplib
@@ -47,6 +49,17 @@ from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import quote, unquote
 
+try:
+    import msvcrt  # reading single keys on Windows
+except ImportError:
+    msvcrt = None
+try:
+    import select
+    import termios  # the same on macOS and Linux
+    import tty
+except ImportError:
+    termios = None
+
 # ---- Your login (optional) ----------------------------------------------------
 # Use the "Passwort für E-Mail-Programme", not your normal Telekom login password.
 # Keep the r and the quotes. If you fill in PASSWORD, don't share this file.
@@ -62,7 +75,7 @@ MAX_SUBJECT_FOLDER = 40  # the same for folder names; shorter because of Windows
 MAX_ATTACHMENT = 60  # longer attachment names are cut, the file extension is kept
 # Attachments in these folders are not extracted, they stay inside original.eml
 SPAM_FOLDERS = {"spam", "junk", "spamverdacht", "junk-e-mail", "junk_e-mail"}
-SKIP_FOLDERS = set()  # e.g. {"Spam", "Trash"}: names as printed when running
+SKIP_FOLDERS = set()  # always leave these out, e.g. {"Spam", "Trash"}; same rules as --skip
 
 FORMATS = ("eml", "html", "md", "txt")
 LOG_NAME = "already_saved.txt"
@@ -764,15 +777,23 @@ def find_emails(source):
                 yield root / name, root, name[:-4]
 
 
-def convert(source, archive, fmt, keep_eml):
+def convert(source, archive, fmt, keep_eml, only, skip, ask):
     if not source.is_dir():
         sys.exit(f"Folder not found: {source}")
     if archive == source or source in archive.parents:
         sys.exit("Please choose an --output folder outside the archive you are converting.")
+    emails, counts = [], {}
+    for path, mail_folder, name in find_emails(source):
+        label = "/".join(mail_folder.relative_to(source).parts) or "."
+        emails.append((label, path, mail_folder, name))
+        counts[label] = counts.get(label, 0) + 1
+    chosen = choose_folders(list(counts), only, skip, ask, lambda: counts)
     open_archive(archive)
     done, problems, total, saved = read_log(archive), [], 0, 0
     with (archive / LOG_NAME).open("a", encoding="utf-8") as log:
-        for path, mail_folder, name in find_emails(source):
+        for label, path, mail_folder, name in emails:
+            if label not in chosen:
+                continue
             total += 1
             key = json.dumps(["convert", str(source), str(path.relative_to(source)), fmt])
             if key in done:
@@ -793,18 +814,216 @@ def convert(source, archive, fmt, keep_eml):
             if saved % 100 == 0:
                 print(f"  {saved} converted")
     finish(f"Emails found: {total}", saved, problems, archive)
+    print_left_out(list(counts), chosen)
+
+
+# ---- Menus with arrow keys ----------------------------------------------------------------
+
+def menus_work():
+    """False if keys can't be read one by one; then answers are typed instead."""
+    try:
+        return bool(sys.stdin.isatty() and sys.stdout.isatty() and (msvcrt or termios)
+                    and os.environ.get("TERM") != "dumb")
+    except (AttributeError, ValueError):
+        return False
+
+
+def read_key():
+    """Wait for a key; returns 'up', 'down', 'top', 'end', 'enter' or the character."""
+    if msvcrt:
+        key = msvcrt.getwch()
+        if key in ("\x00", "\xe0"):  # special keys arrive as two characters
+            return {"H": "up", "P": "down", "G": "top", "O": "end"}.get(msvcrt.getwch(), "")
+    else:
+        fd = sys.stdin.fileno()
+        data = os.read(fd, 1)
+        if not data:
+            raise EOFError
+        if data == b"\x1b":
+            while select.select([fd], [], [], 0.05)[0]:
+                data += os.read(fd, 1)
+                if len(data) > 2 and (data[-1:].isalpha() or data[-1:] == b"~"):
+                    break
+            return {"A": "up", "B": "down", "H": "top", "F": "end"}.get(data[-1:].decode("latin-1"), "")
+        key = data.decode("latin-1")
+    if key == "\x03":
+        raise KeyboardInterrupt
+    return "enter" if key in ("\r", "\n") else key.lower()
+
+
+def check_mark():
+    old_console = os.name == "nt" and not (os.environ.get("WT_SESSION") or os.environ.get("TERM_PROGRAM"))
+    mark = "\u221a" if old_console else "\u2713"  # the old Windows console has no real check mark
+    try:
+        mark.encode(sys.stdout.encoding or "ascii")
+        return mark
+    except (LookupError, UnicodeEncodeError):
+        return "x"
+
+
+def show_menu(title, hint, size, line, on_key, start=0):
+    """Draw `size` rows and react to keys until on_key(key, row) returns True."""
+    if os.name == "nt":
+        os.system("")  # switches on cursor control in the Windows console
+    old_settings = None
+    if not msvcrt:
+        old_settings = termios.tcgetattr(sys.stdin.fileno())
+        tty.setcbreak(sys.stdin.fileno())
+    row, top, drawn = start, 0, 0
+    try:
+        sys.stdout.write("\x1b[?25l\x1b[?7l")  # hide the cursor, no line wrapping
+        while True:
+            visible = max(3, min(size, shutil.get_terminal_size().lines - 6))
+            top = max(row - visible + 1, min(top, row, size - visible), 0)
+            rows = [f"\x1b[7m> {line(i)} \x1b[0m" if i == row else f"  {line(i)}"
+                    for i in range(top, min(top + visible, size))]
+            screen = [title, f"  ... {top} more above" if top else ""] + rows
+            below = size - top - visible
+            screen += [f"  ... {below} more below" if below > 0 else "", hint]
+            sys.stdout.write((f"\x1b[{drawn}A" if drawn else "") + "\r\x1b[J" + "\n".join(screen) + "\n")
+            sys.stdout.flush()
+            drawn = len(screen)
+            key = read_key()
+            if key == "up":
+                row = (row - 1) % size
+            elif key == "down":
+                row = (row + 1) % size
+            elif key == "top":
+                row = 0
+            elif key == "end":
+                row = size - 1
+            elif on_key(key, row):
+                sys.stdout.write(f"\x1b[{drawn}A\r\x1b[J")  # the result is printed instead
+                return row
+    finally:
+        sys.stdout.write("\x1b[?25h\x1b[?7h")
+        sys.stdout.flush()
+        if old_settings is not None:
+            termios.tcsetattr(sys.stdin.fileno(), termios.TCSADRAIN, old_settings)
+
+
+def folder_menu(labels, counts):
+    marked, mark = set(labels), check_mark()
+
+    def line(i):
+        if i == len(labels):
+            emails = sum(counts.get(x, 0) for x in marked)
+            return f"Continue ({len(marked)} of {len(labels)} folders, {emails} emails)" if marked \
+                else "Continue (please mark at least one folder)"
+        count = f"  ({counts[labels[i]]} emails)" if labels[i] in counts else ""
+        return f"[{mark if labels[i] in marked else ' '}] {labels[i]}{count}"
+
+    def on_key(key, row):
+        if key == "a":
+            if len(marked) == len(labels):
+                marked.clear()
+            else:
+                marked.update(labels)
+        elif key in ("enter", " ") and row < len(labels):
+            marked.symmetric_difference_update({labels[row]})
+        elif key == "enter":
+            return bool(marked)
+        return False
+
+    print()
+    show_menu("Which folders should be saved?",
+              "Up/Down = move   Enter = mark/unmark   A = all/none   then choose Continue",
+              len(labels) + 1, line, on_key)
+    chosen = [x for x in labels if x in marked]
+    print(f"Folders to save: {'all' if len(chosen) == len(labels) else ', '.join(chosen)}")
+    return chosen
+
+
+# ---- Choosing folders -------------------------------------------------------------------
+
+def matches(label, pattern):
+    """Compare folder names; ignores case and treats spaces and "_" as equal."""
+    label, pattern = (re.sub(r"\s", "_", x.strip().strip("/")).lower() for x in (label, pattern))
+    return label == pattern or fnmatch.fnmatchcase(label, pattern)
+
+
+def print_folders(labels, counts):
+    for i, label in enumerate(labels, 1):
+        count = counts.get(label)
+        print(f"  {i:3}  {label}" + (f"  ({count} emails)" if count is not None else ""))
+
+
+def parse_numbers(text, highest):
+    """'1,3-5' -> {1, 3, 4, 5}; None if it can't be understood."""
+    chosen = set()
+    for item in re.sub(r"\s*-\s*", "-", text).replace(",", " ").split():
+        m = re.fullmatch(r"(\d+)(?:-(\d+))?", item)
+        if not m:
+            return None
+        first, last = int(m.group(1)), int(m.group(2) or m.group(1))
+        if not 1 <= first <= last <= highest:
+            return None
+        chosen.update(range(first, last + 1))
+    return chosen or None
+
+
+def ask_folders(labels, counts):
+    if menus_work():
+        return folder_menu(labels, counts)
+    print("\nWhich folders should be saved?")
+    print_folders(labels, counts)
+    print("Enter = all,  1,3-5 = only these,  not 2,4 = all except these")
+    while True:
+        answer = input("Folders: ").strip().lower()
+        if answer in ("", "all"):
+            return list(labels)
+        exclude = answer.startswith("not ")
+        numbers = parse_numbers(answer[4:] if exclude else answer, len(labels))
+        if numbers is not None:
+            chosen = [x for i, x in enumerate(labels, 1) if (i in numbers) != exclude]
+            if chosen:
+                return chosen
+        print(f"Please use numbers from 1 to {len(labels)}, and keep at least one folder.")
+
+
+def choose_folders(labels, only, skip, ask, count):
+    """Return the folders to save. `count` returns {folder: number of emails}."""
+    for pattern in only + skip:  # a typo must not silently change what is saved
+        if not any(matches(x, pattern) for x in labels):
+            print(f"\nThere is no folder called \"{pattern}\". Available folders:")
+            print_folders(labels, {})
+            sys.exit(1)
+    chosen = [x for x in labels if not any(matches(x, p) for p in SKIP_FOLDERS)]
+    if only:
+        chosen = [x for x in chosen if any(matches(x, p) for p in only)]
+    chosen = [x for x in chosen if not any(matches(x, p) for p in skip)]
+    if ask and not only and not skip and len(chosen) > 1:
+        chosen = ask_folders(chosen, count())
+    if labels and not chosen:
+        sys.exit("No folders left to save. Please check --only, --skip and SKIP_FOLDERS.")
+    print()
+    return chosen
+
+
+def print_left_out(labels, chosen):
+    left_out = [x for x in labels if x not in chosen]
+    if left_out:
+        print("Folders NOT saved:", ", ".join(left_out))
 
 
 # ---- Start ------------------------------------------------------------------------------
 
 def ask_format(default, choices):
-    print("\nHow should the emails be saved?")
+    title = "How should the emails be saved?"
+    info = {"eml": "one .eml file per email, attachments inside",
+            "html": "one folder per email, looks like the original, opens in a browser",
+            "md": "one folder per email, Markdown text",
+            "txt": "one folder per email, plain text"}
+    print()
+    if menus_work():
+        row = show_menu(title, "Up/Down = move   Enter = choose", len(choices),
+                        lambda i: f"{choices[i]:5}{info[choices[i]]}", lambda key, row: key == "enter",
+                        choices.index(default))
+        print(f"Format: {choices[row]}")
+        return choices[row]
+    print(title)
     for c in choices:
-        info = {"eml": "one .eml file per email, attachments inside",
-                "html": "one folder per email, looks like the original, opens in a browser",
-                "md": "one folder per email, Markdown text",
-                "txt": "one folder per email, plain text"}[c]
-        print(f"  {c:5}{info}")
+        print(f"  {c:5}{info[c]}")
     while True:
         answer = input(f"Format (Enter for {default}): ").strip().lower().lstrip(".") or default
         if answer in choices:
@@ -835,6 +1054,10 @@ def main():
                              "email with its attachments as separate files")
     parser.add_argument("--no-eml", action="store_true",
                         help="with html, md or txt: do not keep the original .eml in each folder")
+    parser.add_argument("--only", metavar="FOLDER", nargs="+", action="extend", default=[],
+                        help="save only these mail folders; * matches anything")
+    parser.add_argument("--skip", metavar="FOLDER", nargs="+", action="extend", default=[],
+                        help="leave out these mail folders; * matches anything")
     parser.add_argument("--convert", metavar="FOLDER", nargs="?", const=str(ARCHIVE),
                         help="convert emails already archived in FOLDER instead of downloading")
     args = parser.parse_args()
@@ -845,12 +1068,13 @@ def main():
     if args.convert is not None:
         if fmt == "eml":
             parser.error("--convert needs --format html, md or txt")
-        if fmt is None:
+        ask = fmt is None
+        if ask:
             fmt = ask_format("html", FORMATS[1:])
             keep_eml = keep_eml and ask_keep_eml()
         source = full_path(args.convert)
         target = full_path(args.output) if args.output else source.with_name(f"{source.name}-{fmt}")
-        convert(source, target, fmt, keep_eml)
+        convert(source, target, fmt, keep_eml, args.only, args.skip, ask)
         return
 
     archive = full_path(args.output or str(ARCHIVE))
@@ -865,10 +1089,26 @@ def main():
             keep_eml = ask_keep_eml()
     if args.no_eml and fmt == "eml":
         sys.exit("--no-eml only works with --format html, md or txt")
-    download(archive, address, password, fmt, keep_eml)
+    download(archive, address, password, fmt, keep_eml, args.only, args.skip, interactive)
 
 
-def download(archive, address, password, fmt, keep_eml):
+def quoted(name):
+    return '"' + name.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def count_emails(imap, folders):
+    counts = {}
+    for raw_name, parts, _ in folders:
+        try:
+            status, data = imap.status(quoted(raw_name), "(MESSAGES)")
+            counts["/".join(parts)] = int(re.search(rb"MESSAGES (\d+)", data[-1]).group(1))
+        except (imaplib.IMAP4.error, AttributeError, TypeError) as e:
+            if isinstance(e, imaplib.IMAP4.abort):
+                sys.exit(f"Connection lost ({e}). Please run the script again.")
+    return counts
+
+
+def download(archive, address, password, fmt, keep_eml, only, skip, ask):
     done = read_log(archive)
     imap = imaplib.IMAP4_SSL(SERVER, PORT, timeout=120)
     try:
@@ -877,16 +1117,18 @@ def download(archive, address, password, fmt, keep_eml):
         sys.exit(f"Login failed: {e}\nUse the 'Passwort für E-Mail-Programme', "
                  "not your normal Telekom login password.")
 
+    folders = list(list_folders(imap))
+    labels = ["/".join(parts) for _, parts, _ in folders]
+    chosen = choose_folders(labels, only, skip, ask, lambda: count_emails(imap, folders))
+
     on_server = saved = 0
     problems = []
     with (archive / LOG_NAME).open("a", encoding="utf-8") as log:
-        for raw_name, parts, spam in list_folders(imap):
+        for raw_name, parts, spam in folders:
             label = "/".join(parts)
-            if label in SKIP_FOLDERS:
-                print(f"{label}: skipped")
+            if label not in chosen:
                 continue
-            quoted = '"' + raw_name.replace("\\", "\\\\").replace('"', '\\"') + '"'
-            status, _ = imap.select(quoted, readonly=True)
+            status, _ = imap.select(quoted(raw_name), readonly=True)
             if status != "OK":
                 problems.append(f"{label}: folder could not be opened")
                 continue
@@ -930,7 +1172,11 @@ def download(archive, address, password, fmt, keep_eml):
                     print(f"  {i}/{len(uids)}")
     imap.logout()
     finish(f"On server: {on_server}", saved, problems, archive)
+    print_left_out(labels, chosen)
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except (KeyboardInterrupt, EOFError):
+        sys.exit("\nStopped. Emails saved so far are kept; run the script again to continue.")
