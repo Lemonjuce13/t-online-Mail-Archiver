@@ -1,6 +1,6 @@
 # T-Online Mail Archive
  
-A small Python script that downloads a complete `@t-online.de` or `@magenta.de` mailbox and saves every email as its own `.eml` file, named by sender, subject and date.
+A small Python script that downloads a complete `@t-online.de` or `@magenta.de` mailbox and saves every email to your computer, named by sender, subject and date. Emails can be stored as single `.eml` files, or as one folder per email with a readable HTML, Markdown or text version and the attachments as normal files.
  
 It is useful if you are leaving Telekom and want to keep your emails before the mailbox is deleted.
  
@@ -8,7 +8,9 @@ It is useful if you are leaving Telekom and want to keep your emails before the 
  
 - Archives all mail folders on the server, including sent, spam, trash and your own folders
 - Keeps your folder structure
-- Keeps attachments, which are stored inside each `.eml` file
+- Four formats: `eml`, `html`, `md` and `txt`
+- Keeps attachments, either inside the `.eml` file or as separate files
+- Converts an existing `.eml` archive to another format without going online
 - Read-only: never deletes, moves or marks emails as read
 - Can be stopped and run again; only emails that are still missing are downloaded
 - No extra packages needed
@@ -28,7 +30,7 @@ To set the password, log in to the Telekom E-Mail Center and go to:
 python tonline_mail_archive.py
 ```
  
-The script asks for your email address and password, then saves everything to a `Mail-Archive` folder next to the script.
+The script asks for your email address, password and format, then saves everything to a `Mail-Archive` folder next to the script.
  
 ### Options
  
@@ -37,6 +39,9 @@ The script asks for your email address and password, then saves everything to a 
 | `--email` | Your email address | Asks when run |
 | `--password` | Your password for email programs | Asks when run |
 | `--output` | Folder to store the archive in, as an absolute or relative path | `Mail-Archive` next to the script |
+| `--format` | `eml`, `html`, `md` or `txt`, see [Formats](#formats) | Asks when run; `eml` if the login is already provided |
+| `--no-eml` | With `html`, `md` or `txt`: don't keep the original `.eml` in each folder | Original is kept |
+| `--convert [FOLDER]` | Convert an existing archive instead of downloading, see [Converting](#converting-an-existing-archive) | `Mail-Archive` next to the script |
 | `-h`, `--help` | Show the help text | |
  
 Relative paths start from the folder your terminal is in, not from the script's location.
@@ -49,6 +54,12 @@ Choose where to store the archive:
 python tonline_mail_archive.py --output "../mail-archive/"
 ```
  
+Save one folder per email, with attachments as separate files:
+ 
+```
+python tonline_mail_archive.py --format html
+```
+ 
 Provide everything in one call:
  
 ```
@@ -58,7 +69,47 @@ python tonline_mail_archive.py --email you@t-online.de --password "your-password
 > [!WARNING]
 > A password passed with `--password` usually stays in your terminal history. Leave the flag out to be asked for it instead.
  
+## Formats
+ 
+| Format | Result | Best for |
+| --- | --- | --- |
+| `eml` | One file per email, attachments inside | Complete backup, opening in an email program |
+| `html` | One folder per email | Reading emails as they originally looked, in any browser |
+| `md` | One folder per email | Notes, searching, further processing |
+| `txt` | One folder per email | Plain, simple text |
+ 
+With `html`, `md` and `txt`, each email gets its own folder:
+ 
+```
+shop@example.com-Your_invoice_for_March-20240315_143207/
+├── email.html        the readable email (or email.md / email.txt)
+├── invoice.pdf       attachments as normal files
+├── inline/           images shown inside the email
+│   └── logo.png
+└── original.eml      the untouched original
+```
+ 
+- **The original is kept by default.** The other formats don't contain everything, such as the technical headers. Use `--no-eml` to save space.
+- **Images from the internet are not loaded**, because they can tell the sender that you opened the email. Newsletters may therefore show gaps. Images sent with the email are kept.
+- **Scripts and forms are removed** from HTML emails.
+- **Attachments in the spam folder are not extracted.** They stay inside `original.eml`, which is kept for those emails even with `--no-eml`.
+- If an email can't be converted, it is saved as `original.eml` only and listed under problems.
+ 
+## Converting an existing archive
+ 
+You can download everything as `.eml` once and create other formats later, even after the mailbox is gone:
+ 
+```
+python tonline_mail_archive.py --convert "../mail-archive" --format html
+```
+ 
+The result goes to a new folder next to the original, here `../mail-archive-html`. Use `--output` to choose another one. The original archive is not changed.
+ 
+An `html`, `md` or `txt` archive can be converted too, as long as it still contains the `original.eml` files. `SKIP_FOLDERS` does not apply when converting.
+ 
 ## File names
+ 
+With the default `eml` format:
  
 ```
 Mail-Archive/
@@ -69,12 +120,12 @@ Mail-Archive/
         └── hotel@example.com-Booking_confirmation-20240402_091500.eml
 ```
  
-The format is `SENDER-SUBJECT-DATE_TIME.eml`:
+Files and folders are named `SENDER-SUBJECT-DATE_TIME`:
  
 - Spaces and characters that are not allowed in file names become `_`
 - Dashes in the subject become `_`, because `-` separates the fields
 - Sender addresses keep their dashes, so split names from the right: `name.rsplit("-", 2)`
-- Long subjects are shortened in the file name only
+- Long subjects and attachment names are shortened, in the names only
 - Emails that would get the same name are numbered: `_2`, `_3` and so on
 - Times are in your computer's time zone
  
@@ -88,7 +139,9 @@ These can be changed at the top of `tonline_mail_archive.py`:
 | --- | --- |
 | `EMAIL`, `PASSWORD` | Saved login details; flags override them |
 | `ARCHIVE` | Default archive folder |
-| `MAX_SUBJECT` | Maximum subject length in file names |
+| `MAX_SUBJECT`, `MAX_SUBJECT_FOLDER` | Maximum subject length in `.eml` file names and in folder names |
+| `MAX_ATTACHMENT` | Maximum length of attachment names |
+| `SPAM_FOLDERS` | Folders whose attachments are not extracted |
 | `SKIP_FOLDERS` | Folders to leave out, such as `{"Spam", "INBOX/Newsletter"}` |
  
 Folder names in `SKIP_FOLDERS` must match what the script prints while running. Subfolders need their own entry.
@@ -117,6 +170,8 @@ Folder names in `SKIP_FOLDERS` must match what the script prints while running. 
  
 ## Limitations
  
+- Attachments packed by Outlook as `winmail.dat` are saved as that file, not unpacked.
+- HTML emails with complex layouts can look untidy as `md` or `txt`.
 - Contacts and calendars are not included.
 - Emails stored only on your computer are not included.
 - Each run archives one mailbox. Use a different `--output` folder for each address.
@@ -124,4 +179,3 @@ Folder names in `SKIP_FOLDERS` must match what the script prints while running. 
 ## Disclaimer
  
 This is an unofficial project and is not affiliated with Deutsche Telekom or t-online.de. Check that your archive is complete before you delete your mailbox or let it expire.
- 
